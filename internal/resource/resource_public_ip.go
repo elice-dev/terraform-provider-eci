@@ -129,8 +129,9 @@ func (r *ResourcePublicIp) Schema(
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"attached_network_interface_id": schema.StringAttribute{
-				Description: "id of network interface that the public ip attaches to",
-				Required:    true,
+				Description: "id of network interface that the public ip attaches to. " +
+					"Leave it unset for a public ip used by a load balancer.",
+				Optional: true,
 			},
 			"dr": schema.BoolAttribute{
 				Description:   "whether to enable DR support",
@@ -323,7 +324,10 @@ func (r *ResourcePublicIp) Update(
 
 	id := state.Id.ValueString()
 
+	// Send the attachment only when it changed; a null value would detach the network interface.
+	var attachedNetworkInterfaceIdPtr **string = nil
 	var attachedMachineIdPtr *string = nil
+	detached := false
 	if !plan.AttachedNetworkInterfaceId.Equal(state.AttachedNetworkInterfaceId) {
 		if !state.AttachedNetworkInterfaceId.IsNull() && !plan.AttachedNetworkInterfaceId.IsNull() {
 			_, err := r.client.PatchPublicIp(id, &attachedMachineIdPtr, nil)
@@ -331,9 +335,11 @@ func (r *ResourcePublicIp) Update(
 				addResourceError(&resp.Diagnostics, "failed to patch a public ip", id, err)
 				return
 			}
+			detached = true
 		}
 
 		attachedMachineIdPtr = plan.AttachedNetworkInterfaceId.ValueStringPointer()
+		attachedNetworkInterfaceIdPtr = &attachedMachineIdPtr
 	}
 
 	var tagsPtr *map[string]string = nil
@@ -347,10 +353,14 @@ func (r *ResourcePublicIp) Update(
 		tagsPtr = &tags
 	}
 
-	_, err := r.client.PatchPublicIp(id, &attachedMachineIdPtr, tagsPtr)
+	_, err := r.client.PatchPublicIp(id, attachedNetworkInterfaceIdPtr, tagsPtr)
 
 	if err != nil {
 		addResourceError(&resp.Diagnostics, "failed to patch a public ip", id, err)
+		// The ip is already detached, so record that instead of the old attachment.
+		if detached {
+			r.saveCurrentState(ctx, id, &state, resp)
+		}
 		return
 	}
 	tflog.Info(ctx, fmt.Sprintf("successfully patched a public ip: %s", id))
@@ -370,6 +380,19 @@ func (r *ResourcePublicIp) Update(
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *ResourcePublicIp) saveCurrentState(
+	ctx context.Context, id string, state *ResourcePublicIpModel, resp *resource.UpdateResponse,
+) {
+	response, err := r.client.GetPublicIp(id)
+	if err != nil {
+		addResourceError(&resp.Diagnostics, "failed to get a public ip", id, err)
+		return
+	}
+
+	resp.Diagnostics.Append(resourcePublicIpGetResponseToPublicIpModel(ctx, response, state)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
 
 func (r *ResourcePublicIp) Delete(
