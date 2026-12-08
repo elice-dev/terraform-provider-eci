@@ -75,7 +75,7 @@ variable "node_password" {
 - `password` (String, Sensitive) login password of the control plane nodes. It cannot be changed after creation.
 - `tags` (Map of String) User-defined metadata of key-value pairs
 - `target_replicas` (Number) number of control plane nodes (1 or 3)
-- `target_version` (String) kubernetes version of the control plane (e.g. v1.36.0). Upgrades are not supported yet, so it cannot be changed after creation.
+- `target_version` (String) kubernetes version of the control plane (e.g. v1.36.0). Raising it upgrades the control plane in place, one minor version at a time, and needs control_plane_spec.image_id of the new version.
 - `username` (String) login username of the control plane nodes
 
 ### Read-Only
@@ -97,7 +97,7 @@ variable "node_password" {
 
 Required:
 
-- `image_id` (String) id of kubernetes node image of the target version
+- `image_id` (String) id of kubernetes node image of the target version. It is updated in place.
 - `pricing_ids` (Attributes) pricing plans of resources created for the nodes (see [below for nested schema](#nestedatt--control_plane_spec--pricing_ids))
 - `storage_size_gib` (Number) size of each node's block storage in GiB
 

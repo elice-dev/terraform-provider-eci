@@ -75,7 +75,7 @@ resource "eci_load_balancer" "my_load_balancer" {
 - `name` (String) name of the load balancer
 - `pricing_id` (String) id of pricing plan for the load balancer
 - `public_ip_id` (String) id of public ip assigned to the load balancer
-- `rules` (Attributes List) forwarding rules of the load balancer (see [below for nested schema](#nestedatt--rules))
+- `rules` (Attributes List) forwarding rules of the load balancer. Each rule needs its own port, even with a different proto. (see [below for nested schema](#nestedatt--rules))
 - `tags` (Map of String) User-defined metadata of key-value pairs
 
 ### Read-Only
@@ -117,7 +117,7 @@ Required:
 
 Optional:
 
-- `path` (String) HTTP health check path, starting with /
+- `path` (String) HTTP health check path, starting with /. Required for HTTP.
 
 
 <a id="nestedatt--rules--servers"></a>

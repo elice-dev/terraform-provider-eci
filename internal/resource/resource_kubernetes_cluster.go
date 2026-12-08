@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -44,34 +45,37 @@ type ControlPlaneSpecModel struct {
 }
 
 type ResourceKubernetesClusterModel struct {
-	Id               types.String          `tfsdk:"id"`
-	Tags             types.Map             `tfsdk:"tags"`
-	Created          types.String          `tfsdk:"created"`
-	Modified         types.String          `tfsdk:"modified"`
-	ZoneId           types.String          `tfsdk:"zone_id"`
-	OrganizationId   types.String          `tfsdk:"organization_id"`
-	Name             types.String          `tfsdk:"name"`
-	TargetVersion    types.String          `tfsdk:"target_version"`
-	CurrentVersion   types.String          `tfsdk:"current_version"`
-	AttachedSubnetId types.String          `tfsdk:"attached_subnet_id"`
-	TargetReplicas   types.Int64           `tfsdk:"target_replicas"`
-	CurrentReplicas  types.Int64           `tfsdk:"current_replicas"`
-	ControlPlaneSpec ControlPlaneSpecModel `tfsdk:"control_plane_spec"`
-	Username         types.String          `tfsdk:"username"`
-	Password         types.String          `tfsdk:"password"`
-	Endpoint         types.String          `tfsdk:"endpoint"`
-	Ready            types.String          `tfsdk:"ready"`
-	Deleted          types.String          `tfsdk:"deleted"`
-	Status           types.String          `tfsdk:"status"`
+	Id               types.String           `tfsdk:"id"`
+	Tags             types.Map              `tfsdk:"tags"`
+	Created          types.String           `tfsdk:"created"`
+	Modified         types.String           `tfsdk:"modified"`
+	ZoneId           types.String           `tfsdk:"zone_id"`
+	OrganizationId   types.String           `tfsdk:"organization_id"`
+	Name             types.String           `tfsdk:"name"`
+	TargetVersion    types.String           `tfsdk:"target_version"`
+	CurrentVersion   types.String           `tfsdk:"current_version"`
+	AttachedSubnetId types.String           `tfsdk:"attached_subnet_id"`
+	TargetReplicas   types.Int64            `tfsdk:"target_replicas"`
+	CurrentReplicas  types.Int64            `tfsdk:"current_replicas"`
+	ControlPlaneSpec *ControlPlaneSpecModel `tfsdk:"control_plane_spec"`
+	Username         types.String           `tfsdk:"username"`
+	Password         types.String           `tfsdk:"password"`
+	Endpoint         types.String           `tfsdk:"endpoint"`
+	Ready            types.String           `tfsdk:"ready"`
+	Deleted          types.String           `tfsdk:"deleted"`
+	Status           types.String           `tfsdk:"status"`
 }
 
-var _ resource.Resource = &ResourceKubernetesCluster{}
+var (
+	_ resource.Resource               = &ResourceKubernetesCluster{}
+	_ resource.ResourceWithModifyPlan = &ResourceKubernetesCluster{}
+)
 
 type ResourceKubernetesCluster struct {
 	client *api.APIClient
 }
 
-func controlPlaneSpecToAPI(spec ControlPlaneSpecModel) api.ControlPlaneSpec {
+func controlPlaneSpecToAPI(spec *ControlPlaneSpecModel) api.ControlPlaneSpec {
 	return api.ControlPlaneSpec{
 		ImageId:        spec.ImageId.ValueString(),
 		StorageSizeGib: spec.StorageSizeGib.ValueInt64(),
@@ -84,8 +88,8 @@ func controlPlaneSpecToAPI(spec ControlPlaneSpecModel) api.ControlPlaneSpec {
 	}
 }
 
-func controlPlaneSpecFromAPI(spec api.ControlPlaneSpec) ControlPlaneSpecModel {
-	return ControlPlaneSpecModel{
+func controlPlaneSpecFromAPI(spec api.ControlPlaneSpec) *ControlPlaneSpecModel {
+	return &ControlPlaneSpecModel{
 		ImageId:        types.StringValue(spec.ImageId),
 		StorageSizeGib: types.Int64Value(spec.StorageSizeGib),
 		PricingIds: ControlPlanePricingIdsModel{
@@ -155,6 +159,34 @@ func replicasAndTagsPatch(
 	return replicasPtr, tagsPtr, diags
 }
 
+// changedString returns the planned value only when it differs from state.
+func changedString(plan types.String, state types.String) *string {
+	if plan.Equal(state) {
+		return nil
+	}
+	return plan.ValueStringPointer()
+}
+
+// rejectPasswordChange catches changes that errorOnChange could not see at plan time.
+func rejectPasswordChange(
+	diags *diag.Diagnostics, plan types.String, state types.String, reason string,
+) {
+	if !state.IsNull() && !plan.Equal(state) {
+		diags.AddAttributeError(
+			path.Root("password"),
+			"attribute cannot be changed after creation",
+			reason,
+		)
+	}
+}
+
+func upgradeStatus(status string, currentVersion string, targetVersion string) string {
+	if status == "ready" && currentVersion != targetVersion {
+		return "upgrading"
+	}
+	return status
+}
+
 func NewResourceKubernetesCluster() resource.Resource {
 	return &ResourceKubernetesCluster{}
 }
@@ -184,42 +216,52 @@ func kubernetesUsernameValidators() []validator.String {
 	}
 }
 
+// kubernetesSpecAttributes are the spec attributes shared by the control plane and node pools.
+// Only image_id is updated in place; the API keeps the others fixed after creation.
 func kubernetesSpecAttributes(withLoadBalancer bool) map[string]schema.Attribute {
 	pricingIds := map[string]schema.Attribute{
 		"vm_allocation": schema.StringAttribute{
 			Description: "id of pricing plan for the node VM allocations",
 			Required:    true,
+			Validators:  uuidValidators(),
 		},
 		"block_storage": schema.StringAttribute{
 			Description: "id of pricing plan for the node block storages",
 			Required:    true,
+			Validators:  uuidValidators(),
 		},
 		"public_ip": schema.StringAttribute{
 			Description: "id of pricing plan for the node public ips",
 			Required:    true,
+			Validators:  uuidValidators(),
 		},
 	}
 	if withLoadBalancer {
 		pricingIds["load_balancer"] = schema.StringAttribute{
 			Description: "id of pricing plan for the load balancer in front of the API server",
 			Required:    true,
+			Validators:  uuidValidators(),
 		}
 	}
 
 	return map[string]schema.Attribute{
 		"image_id": schema.StringAttribute{
-			Description: "id of kubernetes node image of the target version",
-			Required:    true,
+			Description: "id of kubernetes node image of the target version. " +
+				"It is updated in place.",
+			Required:   true,
+			Validators: uuidValidators(),
 		},
 		"storage_size_gib": schema.Int64Attribute{
-			Description: "size of each node's block storage in GiB",
-			Required:    true,
-			Validators:  []validator.Int64{int64validator.Between(10, 32768)},
+			Description:   "size of each node's block storage in GiB",
+			Required:      true,
+			Validators:    []validator.Int64{int64validator.Between(10, 32768)},
+			PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 		},
 		"pricing_ids": schema.SingleNestedAttribute{
-			Description: "pricing plans of resources created for the nodes",
-			Required:    true,
-			Attributes:  pricingIds,
+			Description:   "pricing plans of resources created for the nodes",
+			Required:      true,
+			Attributes:    pricingIds,
+			PlanModifiers: []planmodifier.Object{objectplanmodifier.RequiresReplace()},
 		},
 	}
 }
@@ -268,13 +310,11 @@ func (r *ResourceKubernetesCluster) Schema(
 			},
 			"target_version": schema.StringAttribute{
 				Description: "kubernetes version of the control plane (e.g. v1.36.0). " +
-					"Upgrades are not supported yet, so it cannot be changed after creation.",
+					"Raising it upgrades the control plane in place, one minor version at a time, " +
+					"and needs control_plane_spec.image_id of the new version.",
 				Required: true,
 				Validators: []validator.String{
 					stringvalidator.RegexMatches(regexpKubernetesVersion, "must look like v1.36.0"),
-				},
-				PlanModifiers: []planmodifier.String{
-					errorOnChange("kubernetes version upgrades are not supported yet"),
 				},
 			},
 			"current_version": schema.StringAttribute{
@@ -284,6 +324,7 @@ func (r *ResourceKubernetesCluster) Schema(
 			"attached_subnet_id": schema.StringAttribute{
 				Description:   "id of subnet that the cluster nodes attach to",
 				Required:      true,
+				Validators:    uuidValidators(),
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"target_replicas": schema.Int64Attribute{
@@ -296,10 +337,9 @@ func (r *ResourceKubernetesCluster) Schema(
 				Computed:    true,
 			},
 			"control_plane_spec": schema.SingleNestedAttribute{
-				Description:   "spec of the control plane nodes",
-				Required:      true,
-				Attributes:    kubernetesSpecAttributes(true),
-				PlanModifiers: []planmodifier.Object{objectplanmodifier.RequiresReplace()},
+				Description: "spec of the control plane nodes",
+				Required:    true,
+				Attributes:  kubernetesSpecAttributes(true),
 			},
 			"username": schema.StringAttribute{
 				Description:   "login username of the control plane nodes",
@@ -314,12 +354,20 @@ func (r *ResourceKubernetesCluster) Schema(
 				Sensitive:  true,
 				Validators: []validator.String{stringvalidator.LengthBetween(1, 256)},
 				PlanModifiers: []planmodifier.String{
-					errorOnChange("the password of a kubernetes cluster cannot be changed"),
+					errorOnChange(
+						"the password of a kubernetes cluster cannot be changed",
+						path.Root("name"),
+						path.Root("attached_subnet_id"),
+						path.Root("username"),
+						path.Root("control_plane_spec").AtName("storage_size_gib"),
+						path.Root("control_plane_spec").AtName("pricing_ids"),
+					),
 				},
 			},
 			"endpoint": schema.StringAttribute{
-				Description: "kubernetes API server endpoint, set once the cluster is ready",
-				Computed:    true,
+				Description:   "kubernetes API server endpoint, set once the cluster is ready",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"ready": schema.StringAttribute{
 				Description: "the time when the kubernetes cluster became ready",
@@ -358,13 +406,23 @@ func (r *ResourceKubernetesCluster) Configure(
 	r.client = client
 }
 
+func (r *ResourceKubernetesCluster) ModifyPlan(
+	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
+) {
+	resp.Diagnostics.Append(requireImageOnUpgrade(
+		ctx, req.Plan, req.State, path.Root("control_plane_spec").AtName("image_id"),
+	)...)
+}
+
+// getStatus reports a ready cluster as upgrading until it reaches target_version.
 func (r *ResourceKubernetesCluster) getStatus(id string) func() (*string, error) {
 	return func() (*string, error) {
 		response, err := r.client.GetKubernetesCluster(id)
 		if err != nil {
 			return nil, err
 		}
-		return &response.Status, nil
+		status := upgradeStatus(response.Status, response.CurrentVersion, response.TargetVersion)
+		return &status, nil
 	}
 }
 
@@ -489,6 +547,10 @@ func (r *ResourceKubernetesCluster) Update(
 	}
 
 	id := state.Id.ValueString()
+	rejectPasswordChange(
+		&resp.Diagnostics, plan.Password, state.Password,
+		"the password of a kubernetes cluster cannot be changed",
+	)
 	replicasPtr, tagsPtr, diags := replicasAndTagsPatch(
 		ctx, plan.TargetReplicas, state.TargetReplicas, plan.Tags, state.Tags,
 	)
@@ -497,11 +559,33 @@ func (r *ResourceKubernetesCluster) Update(
 		return
 	}
 
-	if _, err := r.client.PatchKubernetesCluster(id, replicasPtr, tagsPtr); err != nil {
+	versionPtr := changedString(plan.TargetVersion, state.TargetVersion)
+	if _, err := r.client.PatchKubernetesCluster(
+		id,
+		versionPtr,
+		changedString(plan.ControlPlaneSpec.ImageId, state.ControlPlaneSpec.ImageId),
+		replicasPtr,
+		tagsPtr,
+	); err != nil {
 		addResourceError(&resp.Diagnostics, "failed to patch a kubernetes cluster", id, err)
 		return
 	}
 	tflog.Info(ctx, fmt.Sprintf("successfully patched a kubernetes cluster: %s", id))
+
+	r.refreshState(ctx, id, &state, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if resp.Diagnostics.HasError() || versionPtr == nil {
+		return
+	}
+
+	// Node pools can only be upgraded once the control plane has finished.
+	resp.Diagnostics.Append(waitUntil(r.getStatus(id), "ready", kubernetesMaxRetry)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	r.refreshState(ctx, id, &state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {

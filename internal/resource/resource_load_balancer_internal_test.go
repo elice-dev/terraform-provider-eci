@@ -2,13 +2,19 @@ package resource
 
 import (
 	"context"
+	"net/http"
 	"reflect"
+	"strings"
 	"terraform-provider-eci/internal/api"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func strPtr(s string) *string { return &s }
@@ -223,5 +229,50 @@ func TestLoadBalancerDeleteResult(t *testing.T) {
 				t.Errorf("err = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadBalancerDelete_WaitsForActivation(t *testing.T) {
+	const lbId = "15151515-1515-1515-1515-151515151515"
+	deletes, status := 0, "requested"
+	client, fake := newFakeAPI(t, func(method, _ string) (int, interface{}) {
+		if method == http.MethodDelete {
+			deletes++
+			if deletes == 1 {
+				return http.StatusConflict, apiError("unexpected_status", map[string]interface{}{
+					"resource_load_balancer": map[string]interface{}{"status": "requested"},
+				})
+			}
+			status = "deleted"
+			return http.StatusOK, map[string]string{"id": lbId, "status": "deleting"}
+		}
+		if status == "requested" {
+			status = "activated"
+			return http.StatusOK, map[string]string{"status": "requested"}
+		}
+		return http.StatusOK, map[string]string{"status": status}
+	})
+	r := &ResourceLoadBalancer{client: client}
+	s := validSchema(t, r)
+
+	ctx := context.Background()
+	state := tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
+	if diags := state.SetAttribute(ctx, path.Root("id"), lbId); diags.HasError() {
+		t.Fatalf("SetAttribute: %v", diags)
+	}
+	resp := &fwresource.DeleteResponse{State: state}
+	r.Delete(ctx, fwresource.DeleteRequest{State: state}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete: %v", resp.Diagnostics)
+	}
+
+	want := []string{"DELETE", "GET", "GET", "DELETE", "GET"}
+	if len(fake.requests) != len(want) {
+		t.Fatalf("requests = %v, want methods %v", fake.requests, want)
+	}
+	for i, method := range want {
+		if !strings.HasPrefix(fake.requests[i], method+" ") {
+			t.Errorf("requests = %v, want methods %v", fake.requests, want)
+		}
 	}
 }

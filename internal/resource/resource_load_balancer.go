@@ -71,7 +71,10 @@ type ResourceLoadBalancerModel struct {
 	Status              types.String            `tfsdk:"status"`
 }
 
-var _ resource.Resource = &ResourceLoadBalancer{}
+var (
+	_ resource.Resource                   = &ResourceLoadBalancer{}
+	_ resource.ResourceWithValidateConfig = &ResourceLoadBalancer{}
+)
 
 type ResourceLoadBalancer struct {
 	client *api.APIClient
@@ -224,7 +227,7 @@ func (r *ResourceLoadBalancer) Schema(
 				Validators:  []validator.Int64{int64validator.AtLeast(1)},
 			},
 			"path": schema.StringAttribute{
-				Description: "HTTP health check path, starting with /",
+				Description: "HTTP health check path, starting with /. Required for HTTP.",
 				Optional:    true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtMost(256),
@@ -243,6 +246,7 @@ func (r *ResourceLoadBalancer) Schema(
 			"network_interface_id": schema.StringAttribute{
 				Description: "id of network interface of the backend server",
 				Required:    true,
+				Validators:  uuidValidators(),
 			},
 			"port": schema.Int64Attribute{
 				Description: "port of the backend server",
@@ -327,11 +331,13 @@ func (r *ResourceLoadBalancer) Schema(
 			"attached_network_id": schema.StringAttribute{
 				Description:   "id of virtual network that the load balancer attaches to",
 				Required:      true,
+				Validators:    uuidValidators(),
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"public_ip_id": schema.StringAttribute{
 				Description:   "id of public ip assigned to the load balancer",
 				Required:      true,
+				Validators:    uuidValidators(),
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"kubernetes_cluster_id": schema.StringAttribute{
@@ -339,7 +345,8 @@ func (r *ResourceLoadBalancer) Schema(
 				Computed:    true,
 			},
 			"rules": schema.ListNestedAttribute{
-				Description:  "forwarding rules of the load balancer",
+				Description: "forwarding rules of the load balancer. " +
+					"Each rule needs its own port, even with a different proto.",
 				Required:     true,
 				NestedObject: rule,
 				Validators:   []validator.List{listvalidator.SizeBetween(1, 128)},
@@ -347,6 +354,7 @@ func (r *ResourceLoadBalancer) Schema(
 			"pricing_id": schema.StringAttribute{
 				Description:   "id of pricing plan for the load balancer",
 				Required:      true,
+				Validators:    uuidValidators(),
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"pricing_type": schema.StringAttribute{
@@ -388,6 +396,57 @@ func (r *ResourceLoadBalancer) Configure(
 	}
 
 	r.client = client
+}
+
+// ValidateConfig checks the rules that eci-api would otherwise reject only at apply.
+func (r *ResourceLoadBalancer) ValidateConfig(
+	ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse,
+) {
+	var rules types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("rules"), &rules)...)
+	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
+		return
+	}
+
+	rulesByPort := map[int64]int{}
+	for i, element := range rules.Elements() {
+		rule, ok := element.(types.Object)
+		if !ok || rule.IsNull() || rule.IsUnknown() {
+			continue
+		}
+		rulePath := path.Root("rules").AtListIndex(i)
+
+		if port, ok := rule.Attributes()["port"].(types.Int64); ok &&
+			!port.IsNull() && !port.IsUnknown() {
+			if first, exists := rulesByPort[port.ValueInt64()]; exists {
+				resp.Diagnostics.AddAttributeError(
+					rulePath.AtName("port"),
+					"duplicate load balancer port",
+					fmt.Sprintf(
+						"port %d is already used by rules[%d]; eci-api allows one rule per port",
+						port.ValueInt64(),
+						first,
+					),
+				)
+			} else {
+				rulesByPort[port.ValueInt64()] = i
+			}
+		}
+
+		healthcheck, ok := rule.Attributes()["healthcheck"].(types.Object)
+		if !ok || healthcheck.IsNull() || healthcheck.IsUnknown() {
+			continue
+		}
+		proto, _ := healthcheck.Attributes()["proto"].(types.String)
+		healthPath, _ := healthcheck.Attributes()["path"].(types.String)
+		if proto.ValueString() == "HTTP" && healthPath.IsNull() {
+			resp.Diagnostics.AddAttributeError(
+				rulePath.AtName("healthcheck").AtName("path"),
+				"missing health check path",
+				"path is required for an HTTP health check",
+			)
+		}
+	}
 }
 
 func (r *ResourceLoadBalancer) getStatus(id string) func() (*string, error) {
@@ -596,6 +655,14 @@ func (r *ResourceLoadBalancer) Delete(
 	id := state.Id.ValueString()
 
 	_, err := r.client.DeleteLoadBalancer(id)
+	// e.g. a load balancer tainted by an activation timeout; eci-api deletes only activated ones.
+	if isUnexpectedStatus(err, "resource_load_balancer", "requested") {
+		resp.Diagnostics.Append(waitUntil(r.getStatus(id), "activated", loadBalancerMaxRetry)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		_, err = r.client.DeleteLoadBalancer(id)
+	}
 	successMessage, err := loadBalancerDeleteResult(err)
 	if err != nil {
 		addResourceError(&resp.Diagnostics, "failed to delete a load balancer", id, err)

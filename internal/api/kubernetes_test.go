@@ -52,22 +52,37 @@ func TestPostKubernetesCluster_SendsFullBody(t *testing.T) {
 func TestPatchKubernetesCluster_SendsOnlySetFields(t *testing.T) {
 	replicas := int64(1)
 	tags := map[string]string{"team": "cloud"}
+	version := "v1.37.0"
+	image := "img-2"
 
 	cases := []struct {
 		name     string
+		version  *string
+		image    *string
 		replicas *int64
 		tags     *map[string]string
 		want     string
 	}{
-		{"nothing", nil, nil, `{}`},
-		{"replicas", &replicas, nil, `{"target_replicas": 1}`},
-		{"both", &replicas, &tags, `{"target_replicas": 1, "tags": {"team": "cloud"}}`},
+		{"nothing", nil, nil, nil, nil, `{}`},
+		{"replicas", nil, nil, &replicas, nil, `{"target_replicas": 1}`},
+		{"both", nil, nil, &replicas, &tags, `{"target_replicas": 1, "tags": {"team": "cloud"}}`},
+		{"re-image", nil, &image, nil, nil, `{"image_id": "img-2"}`},
+		{
+			"upgrade",
+			&version,
+			&image,
+			nil,
+			nil,
+			`{"target_version": "v1.37.0", "image_id": "img-2"}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			client, fs := newFakeClient(t, http.StatusOK, `{"id":"`+clusterId+`"}`)
 			if _, err := client.PatchKubernetesCluster(
 				clusterId,
+				tc.version,
+				tc.image,
 				tc.replicas,
 				tc.tags,
 			); err != nil {
@@ -177,19 +192,43 @@ func TestPostKubernetesNodePool_SendsFullBody(t *testing.T) {
 
 func TestPatchKubernetesNodePool_SendsOnlySetFields(t *testing.T) {
 	replicas := int64(8)
-	client, fs := newFakeClient(t, http.StatusOK, `{"id":"`+nodePoolId+`"}`)
+	version := "v1.37.0"
+	image := "img-3"
 
-	if _, err := client.PatchKubernetesNodePool(nodePoolId, &replicas, nil); err != nil {
-		t.Fatalf("PatchKubernetesNodePool: %v", err)
+	cases := []struct {
+		name     string
+		version  *string
+		image    *string
+		replicas *int64
+		want     string
+	}{
+		{"replicas", nil, nil, &replicas, `{"target_replicas": 8}`},
+		{
+			"upgrade",
+			&version,
+			&image,
+			nil,
+			`{"target_version": "v1.37.0", "image_id": "img-3"}`,
+		},
 	}
-	req := fs.only()
-	assertRequest(
-		t,
-		req,
-		http.MethodPatch,
-		"/user/resource/compute/kubernetes_node_pool/"+nodePoolId,
-	)
-	assertJSONEqual(t, "body", req.Body, `{"target_replicas": 8}`)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, fs := newFakeClient(t, http.StatusOK, `{"id":"`+nodePoolId+`"}`)
+			if _, err := client.PatchKubernetesNodePool(
+				nodePoolId, tc.version, tc.image, tc.replicas, nil,
+			); err != nil {
+				t.Fatalf("PatchKubernetesNodePool: %v", err)
+			}
+			req := fs.only()
+			assertRequest(
+				t,
+				req,
+				http.MethodPatch,
+				"/user/resource/compute/kubernetes_node_pool/"+nodePoolId,
+			)
+			assertJSONEqual(t, "body", req.Body, tc.want)
+		})
+	}
 }
 
 func TestGetKubernetesNodePool_ParsesResponse(t *testing.T) {

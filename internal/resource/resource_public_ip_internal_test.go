@@ -125,3 +125,43 @@ func TestPublicIpUpdate_SendsAttachmentOnlyWhenChanged(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicIpUpdate_RecordsDetachWhenAttachFails(t *testing.T) {
+	ctx := context.Background()
+	patches := 0
+	client, _ := newFakeAPI(t, func(method, _ string) (int, interface{}) {
+		if method == http.MethodPatch {
+			patches++
+			if patches == 2 {
+				return http.StatusConflict, apiError("unexpected_status", nil)
+			}
+			return http.StatusOK, map[string]string{"id": publicIpId}
+		}
+		return http.StatusOK, map[string]interface{}{
+			"id": publicIpId, "tags": map[string]string{}, "created": "2026-11-18T00:00:00Z",
+			"zone_id": publicIpId, "organization_id": publicIpId, "dr": false,
+			"pool_id": publicIpId, "status": "active", "ip": "1.2.3.4",
+			"pricing_id": publicIpId, "pricing_type": "ondemand",
+		}
+	})
+	r := &ResourcePublicIp{client: client}
+	s := validSchema(t, r)
+	typ := s.Type().TerraformType(ctx).(tftypes.Object)
+
+	nic, newNic := "nic-1", "nic-2"
+	state := tfsdk.State{Schema: s, Raw: publicIpValue(typ, &nic, map[string]string{})}
+	resp := &fwresource.UpdateResponse{State: state}
+	r.Update(ctx, fwresource.UpdateRequest{
+		State: state,
+		Plan:  tfsdk.Plan{Schema: s, Raw: publicIpValue(typ, &newNic, map[string]string{})},
+	}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected the failed attach to be reported")
+	}
+	var got ResourcePublicIpModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
+	if !got.AttachedNetworkInterfaceId.IsNull() {
+		t.Errorf("state must record the detach, got %v", got.AttachedNetworkInterfaceId)
+	}
+}

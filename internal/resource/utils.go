@@ -4,11 +4,23 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"terraform-provider-eci/internal/api"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 )
+
+// eci-api returns ids in lower case, so any other spelling would not match state after apply.
+var regexpUuid = regexp.MustCompile(
+	`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`,
+)
+
+func uuidValidators() []validator.String {
+	return []validator.String{stringvalidator.RegexMatches(regexpUuid, "must be a lower case UUID")}
+}
 
 func addResourceError(
 	diags *diag.Diagnostics,
@@ -31,29 +43,36 @@ func isResourceDeleted(err error, resourceKey string, deletedStatus string) (str
 		return "successfully deleted", nil
 	}
 
-	var apiError *api.APIError
-	if !errors.As(err, &apiError) {
-		return "", err
+	if isNotFound(err) {
+		return "resource does not exist", nil
 	}
 
-	switch apiError.HttpCode {
-	case 404:
-		return "resource does not exist", nil
-
-	case 409:
-		if apiError.IsCode("unexpected_status") &&
-			apiError.Detail != nil {
-			resource, resourceExists := (*apiError.Detail)[resourceKey]
-
-			if resourceExists {
-				if resource.(map[string]interface{})["status"] == deletedStatus {
-					return "resource is already deleted", nil
-				}
-			}
-		}
+	if isUnexpectedStatus(err, resourceKey, deletedStatus) {
+		return "resource is already deleted", nil
 	}
 
 	return "", err
+}
+
+// isUnexpectedStatus reports whether err is a 409 unexpected_status with the given status.
+func isUnexpectedStatus(err error, resourceKey string, status string) bool {
+	var apiError *api.APIError
+	if !errors.As(err, &apiError) || apiError.HttpCode != 409 ||
+		!apiError.IsCode("unexpected_status") || apiError.Detail == nil {
+		return false
+	}
+
+	resource, ok := (*apiError.Detail)[resourceKey].(map[string]interface{})
+	return ok && resource["status"] == status
+}
+
+// isRetryable reports whether polling may succeed later: network errors, 429 and 5xx.
+func isRetryable(err error) bool {
+	var apiError *api.APIError
+	if !errors.As(err, &apiError) {
+		return true
+	}
+	return apiError.HttpCode == 429 || apiError.HttpCode >= 500
 }
 
 // sleep is replaced in tests.
@@ -67,12 +86,16 @@ func waitStatus(
 	for retryIndex := 0; retryIndex < maxRetry; retryIndex++ {
 		status, err := getStatus()
 
-		if err != nil {
+		switch {
+		case err != nil && !isRetryable(err):
+			diags.AddError("failed to get status", err.Error())
+			return nil, diags
+		case err != nil:
 			diags.Append(diag.NewWarningDiagnostic(
 				"failed to get status",
 				fmt.Sprintf("retry: %d (err: %s)", retryIndex, err.Error()),
 			))
-		} else {
+		default:
 			for _, targetStatus := range targetStatuses {
 				if targetStatus == *status {
 					return &targetStatus, diags
@@ -100,12 +123,14 @@ func waitUntil(getStatus func() (*string, error), target string, maxRetry int) d
 	return diags
 }
 
+// eci-api reports a missing resource as 409 not_found.
 func isNotFound(err error) bool {
 	var apiError *api.APIError
-	return errors.As(err, &apiError) && apiError.HttpCode == 404
+	return errors.As(err, &apiError) &&
+		(apiError.HttpCode == 404 || (apiError.HttpCode == 409 && apiError.IsCode("not_found")))
 }
 
-// waitDeleted polls until the resource is deleted, treating 404 as deleted.
+// waitDeleted polls until the resource is deleted, treating not found as deleted.
 func waitDeleted(getStatus func() (*string, error), maxRetry int) diag.Diagnostics {
 	_, diags := waitStatus(
 		func() (*string, error) {

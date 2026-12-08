@@ -90,10 +90,14 @@ func (api *APIClient) PostKubernetesNodePool(
 
 func (api *APIClient) PatchKubernetesNodePool(
 	id string,
+	targetVersionPtr *string,
+	imageIdPtr *string,
 	targetReplicasPtr *int64,
 	tagsPtr *map[string]string,
 ) (*ResourceKubernetesNodePoolPatchResponse, error) {
 	params := map[string]interface{}{}
+	setIfNotNil(params, "target_version", targetVersionPtr)
+	setIfNotNil(params, "image_id", imageIdPtr)
 	setIfNotNil(params, "target_replicas", targetReplicasPtr)
 	setIfNotNil(params, "tags", tagsPtr)
 

@@ -2,6 +2,7 @@ package resource
 
 import (
 	"context"
+	"net/http"
 	"reflect"
 	"strings"
 	"terraform-provider-eci/internal/api"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -97,19 +100,104 @@ func TestErrorOnChange(t *testing.T) {
 	}
 }
 
+func TestErrorOnChange_AllowsReplacement(t *testing.T) {
+	ctx := context.Background()
+	s := validSchema(t, NewResourceKubernetesCluster())
+	state := clusterState(t, s, clusterModel("v1.36.0", testImageId))
+
+	cases := []struct {
+		name      string
+		change    func(*ResourceKubernetesClusterModel)
+		wantError bool
+	}{
+		{"in place", func(*ResourceKubernetesClusterModel) {}, true},
+		{"with a new name", func(m *ResourceKubernetesClusterModel) {
+			m.Name = types.StringValue("other")
+		}, false},
+		{"with a new storage size", func(m *ResourceKubernetesClusterModel) {
+			m.ControlPlaneSpec.StorageSizeGib = types.Int64Value(80)
+		}, false},
+		{"with an unknown username", func(m *ResourceKubernetesClusterModel) {
+			m.Username = types.StringUnknown()
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			planned := clusterModel("v1.36.0", testImageId)
+			planned.Password = types.StringValue("n3w")
+			tc.change(&planned)
+			plan := tfsdk.Plan{Schema: s, Raw: clusterState(t, s, planned).Raw}
+
+			req := planmodifier.StringRequest{
+				Path:        path.Root("password"),
+				State:       state,
+				Plan:        plan,
+				StateValue:  types.StringValue("s3cret"),
+				PlanValue:   types.StringValue("n3w"),
+				ConfigValue: types.StringValue("n3w"),
+			}
+			resp := &planmodifier.StringResponse{PlanValue: req.PlanValue}
+			s.Attributes["password"].(schema.StringAttribute).PlanModifiers[0].
+				PlanModifyString(ctx, req, resp)
+
+			if resp.Diagnostics.HasError() != tc.wantError {
+				t.Errorf("error = %v, want %v (%v)",
+					resp.Diagnostics.HasError(), tc.wantError, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestRequireImageOnUpgrade(t *testing.T) {
+	ctx := context.Background()
+	s := validSchema(t, NewResourceKubernetesCluster())
+	state := clusterState(t, s, clusterModel("v1.36.0", testImageId))
+	imagePath := path.Root("control_plane_spec").AtName("image_id")
+
+	cases := []struct {
+		name      string
+		planned   ResourceKubernetesClusterModel
+		wantError bool
+	}{
+		{"unchanged", clusterModel("v1.36.0", testImageId), false},
+		{"re-image", clusterModel("v1.36.0", testOtherImageId), false},
+		{"upgrade with a new image", clusterModel("v1.37.0", testOtherImageId), false},
+		{"upgrade keeping the image", clusterModel("v1.37.0", testImageId), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := tfsdk.Plan{Schema: s, Raw: clusterState(t, s, tc.planned).Raw}
+			diags := requireImageOnUpgrade(ctx, plan, state, imagePath)
+			if diags.HasError() != tc.wantError {
+				t.Errorf("error = %v, want %v (%v)", diags.HasError(), tc.wantError, diags)
+			}
+		})
+	}
+
+	create := tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
+	plan := tfsdk.Plan{Schema: s, Raw: clusterState(t, s, clusterModel("v1.37.0", testImageId)).Raw}
+	if diags := requireImageOnUpgrade(ctx, plan, create, imagePath); diags.HasError() {
+		t.Errorf("create must not be checked: %v", diags)
+	}
+}
+
 func TestKubernetesClusterSchema_ChangeEffects(t *testing.T) {
 	s := validSchema(t, NewResourceKubernetesCluster())
 	replaced, rejected := changeEffects(t, s)
 
+	// target_version and control_plane_spec.image_id are patched in place.
 	wantReplaced := map[string]bool{
-		"name": true, "attached_subnet_id": true, "username": true, "control_plane_spec": true,
+		"name":                                true,
+		"attached_subnet_id":                  true,
+		"username":                            true,
+		"control_plane_spec.storage_size_gib": true,
+		"control_plane_spec.pricing_ids":      true,
 	}
 	if !reflect.DeepEqual(replaced, wantReplaced) {
 		t.Errorf("RequiresReplace attributes = %v, want %v", replaced, wantReplaced)
 	}
-	wantRejected := map[string]bool{"target_version": true, "password": true}
-	if !reflect.DeepEqual(rejected, wantRejected) {
-		t.Errorf("rejected attributes = %v, want %v", rejected, wantRejected)
+	if !reflect.DeepEqual(rejected, map[string]bool{"password": true}) {
+		t.Errorf("rejected attributes = %v, want only password", rejected)
 	}
 
 	if !s.Attributes["password"].IsSensitive() {
@@ -126,8 +214,13 @@ func TestKubernetesNodePoolSchema_ChangeEffects(t *testing.T) {
 	s := validSchema(t, NewResourceKubernetesNodePool())
 	replaced, rejected := changeEffects(t, s)
 
+	// image_id is patched in place.
 	wantReplaced := map[string]bool{
-		"cluster_id": true, "name": true, "username": true, "node_pool_spec": true,
+		"cluster_id":                      true,
+		"name":                            true,
+		"username":                        true,
+		"node_pool_spec.storage_size_gib": true,
+		"node_pool_spec.pricing_ids":      true,
 	}
 	if !reflect.DeepEqual(replaced, wantReplaced) {
 		t.Errorf("RequiresReplace attributes = %v, want %v", replaced, wantReplaced)
@@ -139,8 +232,9 @@ func TestKubernetesNodePoolSchema_ChangeEffects(t *testing.T) {
 	if !s.Attributes["password"].IsSensitive() {
 		t.Error("password must be sensitive")
 	}
-	if !s.Attributes["target_version"].IsComputed() || s.Attributes["target_version"].IsRequired() {
-		t.Error("node pool target_version follows the cluster and must be computed only")
+	if !s.Attributes["target_version"].IsComputed() ||
+		!s.Attributes["target_version"].IsOptional() {
+		t.Error("node pool target_version defaults to the cluster version and must be optional")
 	}
 	pricing := s.Attributes["node_pool_spec"].(schema.SingleNestedAttribute).
 		Attributes["pricing_ids"].(schema.SingleNestedAttribute).Attributes
@@ -172,6 +266,7 @@ func TestKubernetesSpecs_RoundTrip(t *testing.T) {
 	if got := nodePoolSpecToAPI(nodePoolSpecFromAPI(np)); !reflect.DeepEqual(got, np) {
 		t.Errorf("node pool spec round trip = %+v, want %+v", got, np)
 	}
+
 }
 
 func TestKubernetesGetResponseToModel_KeepsPassword(t *testing.T) {
@@ -323,5 +418,290 @@ func TestWaitUntil(t *testing.T) {
 		if !diags.HasError() || !strings.Contains(diags[len(diags)-1].Detail(), s) {
 			t.Errorf("status %s should fail right away, got %v", s, diags)
 		}
+	}
+}
+
+const (
+	testClusterId    = "77777777-7777-7777-7777-777777777777"
+	testNodePoolId   = "88888888-8888-8888-8888-888888888888"
+	testImageId      = "33333333-3333-3333-3333-333333333333"
+	testOtherImageId = "44444444-4444-4444-4444-444444444444"
+	testSubnetId     = "99999999-9999-9999-9999-999999999999"
+)
+
+func clusterModel(version string, imageId string) ResourceKubernetesClusterModel {
+	return ResourceKubernetesClusterModel{
+		Id:               types.StringValue(testClusterId),
+		Tags:             types.MapValueMust(types.StringType, map[string]attr.Value{}),
+		Name:             types.StringValue("prod"),
+		TargetVersion:    types.StringValue(version),
+		CurrentVersion:   types.StringValue("v1.36.0"),
+		AttachedSubnetId: types.StringValue(testSubnetId),
+		TargetReplicas:   types.Int64Value(3),
+		CurrentReplicas:  types.Int64Value(3),
+		ControlPlaneSpec: &ControlPlaneSpecModel{
+			ImageId:        types.StringValue(imageId),
+			StorageSizeGib: types.Int64Value(50),
+			PricingIds: ControlPlanePricingIdsModel{
+				VmAllocation: types.StringValue("p-vm"),
+				BlockStorage: types.StringValue("p-bs"),
+				PublicIp:     types.StringValue("p-ip"),
+				LoadBalancer: types.StringValue("p-lb"),
+			},
+		},
+		Username: types.StringValue("admin"),
+		Password: types.StringValue("s3cret"),
+		Status:   types.StringValue("ready"),
+	}
+}
+
+func clusterState(
+	t *testing.T, s schema.Schema, model ResourceKubernetesClusterModel,
+) tfsdk.State {
+	t.Helper()
+	ctx := context.Background()
+	state := tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
+	if diags := state.Set(ctx, &model); diags.HasError() {
+		t.Fatalf("state: %v", diags)
+	}
+	return state
+}
+
+func clusterResponse(
+	targetVersion, currentVersion, imageId string,
+) api.ResourceKubernetesClusterGetResponse {
+	model := clusterModel(targetVersion, imageId)
+	now := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
+	return api.ResourceKubernetesClusterGetResponse{
+		Id:               uuid.MustParse(testClusterId),
+		Tags:             map[string]string{},
+		Created:          now,
+		ZoneId:           uuid.MustParse(fakeOrgId),
+		OrganizationId:   uuid.MustParse(fakeOrgId),
+		Name:             model.Name.ValueString(),
+		TargetVersion:    targetVersion,
+		CurrentVersion:   currentVersion,
+		AttachedSubnetId: uuid.MustParse(testSubnetId),
+		TargetReplicas:   3,
+		CurrentReplicas:  3,
+		ControlPlaneSpec: controlPlaneSpecToAPI(model.ControlPlaneSpec),
+		Username:         "admin",
+		Ready:            &now,
+		Status:           "ready",
+	}
+}
+
+func TestKubernetesClusterUpdate_UpgradesInPlaceAndWaits(t *testing.T) {
+	ctx := context.Background()
+	gets := 0
+	client, fake := newFakeAPI(t, func(method, _ string) (int, interface{}) {
+		if method == http.MethodPatch {
+			return http.StatusOK, map[string]string{"id": testClusterId}
+		}
+		gets++
+		current := "v1.36.0"
+		if gets > 3 {
+			current = "v1.37.0"
+		}
+		return http.StatusOK, clusterResponse("v1.37.0", current, testOtherImageId)
+	})
+	r := &ResourceKubernetesCluster{client: client}
+	s := validSchema(t, r)
+
+	state := clusterState(t, s, clusterModel("v1.36.0", testImageId))
+	req := fwresource.UpdateRequest{
+		State: state,
+		Plan: tfsdk.Plan{
+			Schema: s,
+			Raw:    clusterState(t, s, clusterModel("v1.37.0", testOtherImageId)).Raw,
+		},
+	}
+	resp := &fwresource.UpdateResponse{State: tfsdk.State{Schema: s, Raw: state.Raw}}
+	r.Update(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update: %v", resp.Diagnostics)
+	}
+
+	if fake.requests[0] != "PATCH /user/resource/compute/kubernetes_cluster/"+testClusterId ||
+		!reflect.DeepEqual(fake.bodies[0], map[string]interface{}{
+			"target_version": "v1.37.0", "image_id": testOtherImageId,
+		}) {
+		t.Errorf("first request = %s %v", fake.requests[0], fake.bodies[0])
+	}
+	if gets < 4 {
+		t.Errorf("Update returned before the control plane reached v1.37.0 (%d gets)", gets)
+	}
+
+	var got ResourceKubernetesClusterModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
+	if got.CurrentVersion.ValueString() != "v1.37.0" || got.Password.ValueString() != "s3cret" {
+		t.Errorf("state after upgrade: current_version %v, password kept %v",
+			got.CurrentVersion, got.Password.ValueString() == "s3cret")
+	}
+}
+
+func TestKubernetesClusterUpdate_RejectsPasswordChange(t *testing.T) {
+	client, fake := newFakeAPI(t, func(string, string) (int, interface{}) {
+		return http.StatusOK, map[string]string{"id": testClusterId}
+	})
+	r := &ResourceKubernetesCluster{client: client}
+	s := validSchema(t, r)
+
+	planned := clusterModel("v1.36.0", testImageId)
+	planned.Password = types.StringValue("n3w")
+	state := clusterState(t, s, clusterModel("v1.36.0", testImageId))
+	resp := &fwresource.UpdateResponse{State: state}
+	r.Update(context.Background(), fwresource.UpdateRequest{
+		State: state,
+		Plan:  tfsdk.Plan{Schema: s, Raw: clusterState(t, s, planned).Raw},
+	}, resp)
+
+	if !resp.Diagnostics.HasError() || len(fake.requests) != 0 {
+		t.Errorf("a password change must fail before any request: %v %v",
+			resp.Diagnostics, fake.requests)
+	}
+}
+
+func nodePoolModel() ResourceKubernetesNodePoolModel {
+	return ResourceKubernetesNodePoolModel{
+		Id:              types.StringValue(testNodePoolId),
+		Tags:            types.MapValueMust(types.StringType, map[string]attr.Value{}),
+		ClusterId:       types.StringValue(testClusterId),
+		Name:            types.StringValue("workers"),
+		TargetVersion:   types.StringValue("v1.36.0"),
+		CurrentVersion:  types.StringValue("v1.36.0"),
+		TargetReplicas:  types.Int64Value(2),
+		CurrentReplicas: types.Int64Value(2),
+		NodePoolSpec: &NodePoolSpecModel{
+			ImageId:        types.StringValue(testImageId),
+			StorageSizeGib: types.Int64Value(100),
+			PricingIds: NodePoolPricingIdsModel{
+				VmAllocation: types.StringValue("p-vm"),
+				BlockStorage: types.StringValue("p-bs"),
+				PublicIp:     types.StringValue("p-ip"),
+			},
+		},
+		Username: types.StringValue("admin"),
+		Password: types.StringValue("s3cret"),
+		Status:   types.StringValue("ready"),
+	}
+}
+
+func nodePoolState(
+	t *testing.T, s schema.Schema, model ResourceKubernetesNodePoolModel,
+) tfsdk.State {
+	t.Helper()
+	ctx := context.Background()
+	state := tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
+	if diags := state.Set(ctx, &model); diags.HasError() {
+		t.Fatalf("state: %v", diags)
+	}
+	return state
+}
+
+func nodePoolResponse(
+	model ResourceKubernetesNodePoolModel,
+) api.ResourceKubernetesNodePoolGetResponse {
+	return api.ResourceKubernetesNodePoolGetResponse{
+		Id:              uuid.MustParse(testNodePoolId),
+		Tags:            map[string]string{},
+		Created:         time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC),
+		ZoneId:          uuid.MustParse(fakeOrgId),
+		OrganizationId:  uuid.MustParse(fakeOrgId),
+		ClusterId:       uuid.MustParse(testClusterId),
+		Name:            model.Name.ValueString(),
+		TargetVersion:   model.TargetVersion.ValueString(),
+		CurrentVersion:  model.TargetVersion.ValueString(),
+		TargetReplicas:  model.TargetReplicas.ValueInt64(),
+		CurrentReplicas: model.TargetReplicas.ValueInt64(),
+		NodePoolSpec:    nodePoolSpecToAPI(model.NodePoolSpec),
+		Username:        "admin",
+		Status:          "ready",
+	}
+}
+
+func TestKubernetesNodePoolCreate_RejectsOtherVersion(t *testing.T) {
+	client, fake := newFakeAPI(t, func(string, string) (int, interface{}) {
+		return http.StatusOK, clusterResponse("v1.36.0", "v1.36.0", testImageId)
+	})
+	r := &ResourceKubernetesNodePool{client: client}
+	s := validSchema(t, r)
+
+	planned := nodePoolModel()
+	planned.TargetVersion = types.StringValue("v1.35.0")
+	resp := &fwresource.CreateResponse{
+		State: tfsdk.State{
+			Schema: s,
+			Raw:    tftypes.NewValue(s.Type().TerraformType(context.Background()), nil),
+		},
+	}
+	r.Create(context.Background(), fwresource.CreateRequest{
+		Plan: tfsdk.Plan{Schema: s, Raw: nodePoolState(t, s, planned).Raw},
+	}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected a version mismatch error")
+	}
+	if len(fake.requests) != 1 || !strings.HasPrefix(fake.requests[0], "GET ") {
+		t.Errorf("only the cluster may be read before failing, got %v", fake.requests)
+	}
+}
+
+// A create that fails right after POST leaves a state with only the id, which must stay readable
+// so that the next plan can refresh and replace it, and destroy can delete it.
+func TestKubernetesPartialState_ReadAndDelete(t *testing.T) {
+	ctx := context.Background()
+	cluster := clusterResponse("v1.36.0", "v1.36.0", testImageId)
+	pool := nodePoolResponse(nodePoolModel())
+
+	client, fake := newFakeAPI(t, func(method, path string) (int, interface{}) {
+		switch {
+		case method == http.MethodDelete:
+			return http.StatusOK, map[string]string{"id": testClusterId, "status": "deleting"}
+		case strings.Contains(path, "kubernetes_node_pool"):
+			return http.StatusOK, pool
+		default:
+			return http.StatusOK, cluster
+		}
+	})
+
+	for _, r := range []fwresource.Resource{
+		&ResourceKubernetesCluster{client: client},
+		&ResourceKubernetesNodePool{client: client},
+	} {
+		s := validSchema(t, r)
+		partial := tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
+		if diags := partial.SetAttribute(ctx, path.Root("id"), testClusterId); diags.HasError() {
+			t.Fatalf("SetAttribute: %v", diags)
+		}
+
+		readResp := &fwresource.ReadResponse{State: partial}
+		r.Read(ctx, fwresource.ReadRequest{State: partial}, readResp)
+		if readResp.Diagnostics.HasError() {
+			t.Errorf("Read of partial state: %v", readResp.Diagnostics)
+		}
+
+		pool.Status, cluster.Status = "deleted", "deleted"
+		deleteResp := &fwresource.DeleteResponse{State: partial}
+		r.Delete(ctx, fwresource.DeleteRequest{State: partial}, deleteResp)
+		if deleteResp.Diagnostics.HasError() {
+			t.Errorf("Delete of partial state: %v", deleteResp.Diagnostics)
+		}
+		pool.Status, cluster.Status = "ready", "ready"
+	}
+	if len(fake.requests) == 0 {
+		t.Error("no request was made")
+	}
+}
+
+func TestUpgradeStatus(t *testing.T) {
+	if got := upgradeStatus("ready", "v1.36.0", "v1.37.0"); got != "upgrading" {
+		t.Errorf("ready while behind = %s", got)
+	}
+	if got := upgradeStatus("ready", "v1.37.0", "v1.37.0"); got != "ready" {
+		t.Errorf("ready at target = %s", got)
+	}
+	if got := upgradeStatus("deleting", "v1.36.0", "v1.37.0"); got != "deleting" {
+		t.Errorf("deleting = %s", got)
 	}
 }

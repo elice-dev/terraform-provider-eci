@@ -12,7 +12,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -33,33 +32,36 @@ type NodePoolSpecModel struct {
 }
 
 type ResourceKubernetesNodePoolModel struct {
-	Id              types.String      `tfsdk:"id"`
-	Tags            types.Map         `tfsdk:"tags"`
-	Created         types.String      `tfsdk:"created"`
-	Modified        types.String      `tfsdk:"modified"`
-	ZoneId          types.String      `tfsdk:"zone_id"`
-	OrganizationId  types.String      `tfsdk:"organization_id"`
-	ClusterId       types.String      `tfsdk:"cluster_id"`
-	Name            types.String      `tfsdk:"name"`
-	TargetVersion   types.String      `tfsdk:"target_version"`
-	CurrentVersion  types.String      `tfsdk:"current_version"`
-	TargetReplicas  types.Int64       `tfsdk:"target_replicas"`
-	CurrentReplicas types.Int64       `tfsdk:"current_replicas"`
-	NodePoolSpec    NodePoolSpecModel `tfsdk:"node_pool_spec"`
-	Username        types.String      `tfsdk:"username"`
-	Password        types.String      `tfsdk:"password"`
-	Ready           types.String      `tfsdk:"ready"`
-	Deleted         types.String      `tfsdk:"deleted"`
-	Status          types.String      `tfsdk:"status"`
+	Id              types.String       `tfsdk:"id"`
+	Tags            types.Map          `tfsdk:"tags"`
+	Created         types.String       `tfsdk:"created"`
+	Modified        types.String       `tfsdk:"modified"`
+	ZoneId          types.String       `tfsdk:"zone_id"`
+	OrganizationId  types.String       `tfsdk:"organization_id"`
+	ClusterId       types.String       `tfsdk:"cluster_id"`
+	Name            types.String       `tfsdk:"name"`
+	TargetVersion   types.String       `tfsdk:"target_version"`
+	CurrentVersion  types.String       `tfsdk:"current_version"`
+	TargetReplicas  types.Int64        `tfsdk:"target_replicas"`
+	CurrentReplicas types.Int64        `tfsdk:"current_replicas"`
+	NodePoolSpec    *NodePoolSpecModel `tfsdk:"node_pool_spec"`
+	Username        types.String       `tfsdk:"username"`
+	Password        types.String       `tfsdk:"password"`
+	Ready           types.String       `tfsdk:"ready"`
+	Deleted         types.String       `tfsdk:"deleted"`
+	Status          types.String       `tfsdk:"status"`
 }
 
-var _ resource.Resource = &ResourceKubernetesNodePool{}
+var (
+	_ resource.Resource               = &ResourceKubernetesNodePool{}
+	_ resource.ResourceWithModifyPlan = &ResourceKubernetesNodePool{}
+)
 
 type ResourceKubernetesNodePool struct {
 	client *api.APIClient
 }
 
-func nodePoolSpecToAPI(spec NodePoolSpecModel) api.NodePoolSpec {
+func nodePoolSpecToAPI(spec *NodePoolSpecModel) api.NodePoolSpec {
 	return api.NodePoolSpec{
 		ImageId:        spec.ImageId.ValueString(),
 		StorageSizeGib: spec.StorageSizeGib.ValueInt64(),
@@ -71,8 +73,8 @@ func nodePoolSpecToAPI(spec NodePoolSpecModel) api.NodePoolSpec {
 	}
 }
 
-func nodePoolSpecFromAPI(spec api.NodePoolSpec) NodePoolSpecModel {
-	return NodePoolSpecModel{
+func nodePoolSpecFromAPI(spec api.NodePoolSpec) *NodePoolSpecModel {
+	return &NodePoolSpecModel{
 		ImageId:        types.StringValue(spec.ImageId),
 		StorageSizeGib: types.Int64Value(spec.StorageSizeGib),
 		PricingIds: NodePoolPricingIdsModel{
@@ -164,6 +166,7 @@ func (r *ResourceKubernetesNodePool) Schema(
 			"cluster_id": schema.StringAttribute{
 				Description:   "id of kubernetes cluster that the node pool joins",
 				Required:      true,
+				Validators:    uuidValidators(),
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"name": schema.StringAttribute{
@@ -173,8 +176,14 @@ func (r *ResourceKubernetesNodePool) Schema(
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"target_version": schema.StringAttribute{
-				Description:   "kubernetes version of the nodes, following the cluster",
-				Computed:      true,
+				Description: "kubernetes version of the nodes. A new node pool takes the cluster " +
+					"version; raising it later upgrades the nodes in place, up to the cluster " +
+					"version, and needs node_pool_spec.image_id of the new version.",
+				Optional: true,
+				Computed: true,
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(regexpKubernetesVersion, "must look like v1.36.0"),
+				},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"current_version": schema.StringAttribute{
@@ -191,10 +200,9 @@ func (r *ResourceKubernetesNodePool) Schema(
 				Computed:    true,
 			},
 			"node_pool_spec": schema.SingleNestedAttribute{
-				Description:   "spec of the nodes",
-				Required:      true,
-				Attributes:    kubernetesSpecAttributes(false),
-				PlanModifiers: []planmodifier.Object{objectplanmodifier.RequiresReplace()},
+				Description: "spec of the nodes",
+				Required:    true,
+				Attributes:  kubernetesSpecAttributes(false),
 			},
 			"username": schema.StringAttribute{
 				Description:   "login username of the nodes",
@@ -208,7 +216,14 @@ func (r *ResourceKubernetesNodePool) Schema(
 				Sensitive:   true,
 				Validators:  []validator.String{stringvalidator.LengthBetween(1, 256)},
 				PlanModifiers: []planmodifier.String{
-					errorOnChange("the password of a node pool cannot be changed"),
+					errorOnChange(
+						"the password of a node pool cannot be changed",
+						path.Root("cluster_id"),
+						path.Root("name"),
+						path.Root("username"),
+						path.Root("node_pool_spec").AtName("storage_size_gib"),
+						path.Root("node_pool_spec").AtName("pricing_ids"),
+					),
 				},
 			},
 			"ready": schema.StringAttribute{
@@ -248,13 +263,23 @@ func (r *ResourceKubernetesNodePool) Configure(
 	r.client = client
 }
 
+func (r *ResourceKubernetesNodePool) ModifyPlan(
+	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
+) {
+	resp.Diagnostics.Append(requireImageOnUpgrade(
+		ctx, req.Plan, req.State, path.Root("node_pool_spec").AtName("image_id"),
+	)...)
+}
+
+// getStatus reports a ready node pool as upgrading until it reaches target_version.
 func (r *ResourceKubernetesNodePool) getStatus(id string) func() (*string, error) {
 	return func() (*string, error) {
 		response, err := r.client.GetKubernetesNodePool(id)
 		if err != nil {
 			return nil, err
 		}
-		return &response.Status, nil
+		status := upgradeStatus(response.Status, response.CurrentVersion, response.TargetVersion)
+		return &status, nil
 	}
 }
 
@@ -284,6 +309,31 @@ func (r *ResourceKubernetesNodePool) Create(
 	resp.Diagnostics.Append(plan.Tags.ElementsAs(ctx, &tags, false)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	// eci-api creates a node pool at the cluster version, so a different one would never match.
+	if !plan.TargetVersion.IsUnknown() && !plan.TargetVersion.IsNull() {
+		cluster, err := r.client.GetKubernetesCluster(plan.ClusterId.ValueString())
+		if err != nil {
+			addResourceError(
+				&resp.Diagnostics,
+				"failed to get the kubernetes cluster",
+				plan.ClusterId.ValueString(),
+				err,
+			)
+			return
+		}
+		if cluster.TargetVersion != plan.TargetVersion.ValueString() {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("target_version"),
+				"target_version must match the cluster on creation",
+				fmt.Sprintf(
+					"a new node pool runs the cluster version %s; upgrade it after creation",
+					cluster.TargetVersion,
+				),
+			)
+			return
+		}
 	}
 
 	response, err := r.client.PostKubernetesNodePool(
@@ -378,6 +428,10 @@ func (r *ResourceKubernetesNodePool) Update(
 	}
 
 	id := state.Id.ValueString()
+	rejectPasswordChange(
+		&resp.Diagnostics, plan.Password, state.Password,
+		"the password of a node pool cannot be changed",
+	)
 	replicasPtr, tagsPtr, diags := replicasAndTagsPatch(
 		ctx, plan.TargetReplicas, state.TargetReplicas, plan.Tags, state.Tags,
 	)
@@ -386,11 +440,32 @@ func (r *ResourceKubernetesNodePool) Update(
 		return
 	}
 
-	if _, err := r.client.PatchKubernetesNodePool(id, replicasPtr, tagsPtr); err != nil {
+	versionPtr := changedString(plan.TargetVersion, state.TargetVersion)
+	if _, err := r.client.PatchKubernetesNodePool(
+		id,
+		versionPtr,
+		changedString(plan.NodePoolSpec.ImageId, state.NodePoolSpec.ImageId),
+		replicasPtr,
+		tagsPtr,
+	); err != nil {
 		addResourceError(&resp.Diagnostics, "failed to patch a node pool", id, err)
 		return
 	}
 	tflog.Info(ctx, fmt.Sprintf("successfully patched a node pool: %s", id))
+
+	r.refreshState(ctx, id, &state, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if resp.Diagnostics.HasError() || versionPtr == nil {
+		return
+	}
+
+	resp.Diagnostics.Append(waitUntil(r.getStatus(id), "ready", kubernetesMaxRetry)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	r.refreshState(ctx, id, &state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {

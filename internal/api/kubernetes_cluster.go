@@ -94,10 +94,14 @@ func (api *APIClient) PostKubernetesCluster(
 
 func (api *APIClient) PatchKubernetesCluster(
 	id string,
+	targetVersionPtr *string,
+	imageIdPtr *string,
 	targetReplicasPtr *int64,
 	tagsPtr *map[string]string,
 ) (*ResourceKubernetesClusterPatchResponse, error) {
 	params := map[string]interface{}{}
+	setIfNotNil(params, "target_version", targetVersionPtr)
+	setIfNotNil(params, "image_id", imageIdPtr)
 	setIfNotNil(params, "target_replicas", targetReplicasPtr)
 	setIfNotNil(params, "tags", tagsPtr)
 

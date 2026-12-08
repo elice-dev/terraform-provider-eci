@@ -50,6 +50,10 @@ resource "eci_kubernetes_node_pool" "workers" {
 - `target_replicas` (Number) number of nodes (1 to 64)
 - `username` (String) login username of the nodes
 
+### Optional
+
+- `target_version` (String) kubernetes version of the nodes. A new node pool takes the cluster version; raising it later upgrades the nodes in place, up to the cluster version, and needs node_pool_spec.image_id of the new version.
+
 ### Read-Only
 
 - `created` (String) the time when the node pool is created
@@ -61,7 +65,6 @@ resource "eci_kubernetes_node_pool" "workers" {
 - `organization_id` (String) id of organization that the node pool belongs to
 - `ready` (String) the time when the node pool became ready
 - `status` (String) status of the node pool
-- `target_version` (String) kubernetes version of the nodes, following the cluster
 - `zone_id` (String) id of zone that the node pool belongs to
 
 <a id="nestedatt--node_pool_spec"></a>
@@ -69,7 +72,7 @@ resource "eci_kubernetes_node_pool" "workers" {
 
 Required:
 
-- `image_id` (String) id of kubernetes node image of the target version
+- `image_id` (String) id of kubernetes node image of the target version. It is updated in place.
 - `pricing_ids` (Attributes) pricing plans of resources created for the nodes (see [below for nested schema](#nestedatt--node_pool_spec--pricing_ids))
 - `storage_size_gib` (Number) size of each node's block storage in GiB
 

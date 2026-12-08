@@ -6,8 +6,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
+const (
+	testNicId      = "12121212-1212-1212-1212-121212121212"
+	testNetworkId  = "13131313-1313-1313-1313-131313131313"
+	testPublicIpId = "14141414-1414-1414-1414-141414141414"
+)
+
 type lbOverrides struct {
 	rules         func(ruleType tftypes.Object) []tftypes.Value
+	nicId         string
 	ruleProto     string
 	rulePort      int64
 	algorithm     string
@@ -39,7 +46,7 @@ func buildLoadBalancer(o lbOverrides) func(tftypes.Object) tftypes.Value {
 		}
 
 		health := map[string]tftypes.Value{
-			"proto":               str(pick(o.healthProto, "HTTP")),
+			"proto":               str(pick(o.healthProto, "TCP")),
 			"port":                num(8080),
 			"interval":            num(5),
 			"timeout":             num(pickN(o.healthTimeout, 3)),
@@ -56,7 +63,7 @@ func buildLoadBalancer(o lbOverrides) func(tftypes.Object) tftypes.Value {
 			"servers": tftypes.NewValue(serversType, []tftypes.Value{
 				object(serverType, map[string]tftypes.Value{
 					"ip":                   str("10.0.0.5"),
-					"network_interface_id": str("nic-1"),
+					"network_interface_id": str(pick(o.nicId, testNicId)),
 					"port":                 num(pickN(o.serverPort, 8080)),
 				}),
 			}),
@@ -72,9 +79,9 @@ func buildLoadBalancer(o lbOverrides) func(tftypes.Object) tftypes.Value {
 		return object(typ, map[string]tftypes.Value{
 			"tags":                strMap(map[string]string{"env": "dev"}),
 			"name":                str("web"),
-			"attached_network_id": str("net-1"),
-			"public_ip_id":        str("pip-1"),
-			"pricing_id":          str("price-1"),
+			"attached_network_id": str(testNetworkId),
+			"public_ip_id":        str(testPublicIpId),
+			"pricing_id":          str(testPricingId),
 			"rules":               tftypes.NewValue(rulesType, rules),
 		})
 	}
@@ -83,10 +90,9 @@ func buildLoadBalancer(o lbOverrides) func(tftypes.Object) tftypes.Value {
 func TestLoadBalancerConfig_Valid(t *testing.T) {
 	path := "/healthz"
 	assertValid(t, validateConfig(t, "eci_load_balancer", buildLoadBalancer(lbOverrides{})))
-	assertValid(
-		t,
-		validateConfig(t, "eci_load_balancer", buildLoadBalancer(lbOverrides{healthPath: &path})),
-	)
+	assertValid(t, validateConfig(t, "eci_load_balancer", buildLoadBalancer(lbOverrides{
+		healthProto: "HTTP", healthPath: &path,
+	})))
 	assertValid(t, validateConfig(t, "eci_load_balancer", buildLoadBalancer(lbOverrides{
 		ruleProto: "UDP", algorithm: "leastconn", healthProto: "TCP", rulePort: 65535,
 	})))
@@ -107,6 +113,21 @@ func TestLoadBalancerConfig_Invalid(t *testing.T) {
 		{"healthcheck proto UDP", lbOverrides{healthProto: "UDP"}, "HTTP"},
 		{"healthcheck timeout negative", lbOverrides{healthTimeout: -1}, "at least 1"},
 		{"healthcheck path without slash", lbOverrides{healthPath: &badPath}, "must start with /"},
+		{"HTTP healthcheck without path", lbOverrides{healthProto: "HTTP"}, "path is required"},
+		{
+			"upper case network interface id",
+			lbOverrides{nicId: "1212121A-1212-1212-1212-121212121212"},
+			"lower case UUID",
+		},
+		{
+			"same port with another proto",
+			lbOverrides{rules: func(ruleType tftypes.Object) []tftypes.Value {
+				tcp := buildLoadBalancerRule(ruleType, "TCP", 53)
+				udp := buildLoadBalancerRule(ruleType, "UDP", 53)
+				return []tftypes.Value{tcp, udp}
+			}},
+			"one rule per port",
+		},
 		{
 			"no rules",
 			lbOverrides{rules: func(tftypes.Object) []tftypes.Value { return []tftypes.Value{} }},
@@ -133,4 +154,23 @@ func TestPublicIpConfig_WithoutNetworkInterface(t *testing.T) {
 			"pricing_id": str("price-1"),
 		})
 	}))
+}
+
+func buildLoadBalancerRule(ruleType tftypes.Object, proto string, port int64) tftypes.Value {
+	serversType := ruleType.AttributeTypes["servers"].(tftypes.List)
+	healthType := ruleType.AttributeTypes["healthcheck"].(tftypes.Object)
+	return object(ruleType, map[string]tftypes.Value{
+		"proto":   str(proto),
+		"port":    num(port),
+		"servers": tftypes.NewValue(serversType, []tftypes.Value{}),
+		"healthcheck": object(healthType, map[string]tftypes.Value{
+			"proto":               str("TCP"),
+			"port":                num(port),
+			"interval":            num(5),
+			"timeout":             num(3),
+			"healthy_threshold":   num(2),
+			"unhealthy_threshold": num(3),
+		}),
+		"algorithm": str("roundrobin"),
+	})
 }

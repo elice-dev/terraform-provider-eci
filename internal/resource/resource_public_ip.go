@@ -327,6 +327,7 @@ func (r *ResourcePublicIp) Update(
 	// Send the attachment only when it changed; a null value would detach the network interface.
 	var attachedNetworkInterfaceIdPtr **string = nil
 	var attachedMachineIdPtr *string = nil
+	detached := false
 	if !plan.AttachedNetworkInterfaceId.Equal(state.AttachedNetworkInterfaceId) {
 		if !state.AttachedNetworkInterfaceId.IsNull() && !plan.AttachedNetworkInterfaceId.IsNull() {
 			_, err := r.client.PatchPublicIp(id, &attachedMachineIdPtr, nil)
@@ -334,6 +335,7 @@ func (r *ResourcePublicIp) Update(
 				addResourceError(&resp.Diagnostics, "failed to patch a public ip", id, err)
 				return
 			}
+			detached = true
 		}
 
 		attachedMachineIdPtr = plan.AttachedNetworkInterfaceId.ValueStringPointer()
@@ -355,6 +357,10 @@ func (r *ResourcePublicIp) Update(
 
 	if err != nil {
 		addResourceError(&resp.Diagnostics, "failed to patch a public ip", id, err)
+		// The ip is already detached, so record that instead of the old attachment.
+		if detached {
+			r.saveCurrentState(ctx, id, &state, resp)
+		}
 		return
 	}
 	tflog.Info(ctx, fmt.Sprintf("successfully patched a public ip: %s", id))
@@ -374,6 +380,19 @@ func (r *ResourcePublicIp) Update(
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *ResourcePublicIp) saveCurrentState(
+	ctx context.Context, id string, state *ResourcePublicIpModel, resp *resource.UpdateResponse,
+) {
+	response, err := r.client.GetPublicIp(id)
+	if err != nil {
+		addResourceError(&resp.Diagnostics, "failed to get a public ip", id, err)
+		return
+	}
+
+	resp.Diagnostics.Append(resourcePublicIpGetResponseToPublicIpModel(ctx, response, state)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
 
 func (r *ResourcePublicIp) Delete(
