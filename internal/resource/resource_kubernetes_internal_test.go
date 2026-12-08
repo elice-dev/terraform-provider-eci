@@ -214,13 +214,14 @@ func TestKubernetesNodePoolSchema_ChangeEffects(t *testing.T) {
 	s := validSchema(t, NewResourceKubernetesNodePool())
 	replaced, rejected := changeEffects(t, s)
 
-	// image_id is patched in place.
+	// image_id and parallel_file_system_id are patched in place.
 	wantReplaced := map[string]bool{
-		"cluster_id":                      true,
-		"name":                            true,
-		"username":                        true,
-		"node_pool_spec.storage_size_gib": true,
-		"node_pool_spec.pricing_ids":      true,
+		"cluster_id":                        true,
+		"name":                              true,
+		"username":                          true,
+		"node_pool_spec.storage_size_gib":   true,
+		"node_pool_spec.pricing_ids":        true,
+		"node_pool_spec.virtual_cluster_id": true,
 	}
 	if !reflect.DeepEqual(replaced, wantReplaced) {
 		t.Errorf("RequiresReplace attributes = %v, want %v", replaced, wantReplaced)
@@ -267,6 +268,11 @@ func TestKubernetesSpecs_RoundTrip(t *testing.T) {
 		t.Errorf("node pool spec round trip = %+v, want %+v", got, np)
 	}
 
+	np.ParallelFileSystemId = strPtr("pfs-1")
+	np.VirtualClusterId = strPtr("vc-1")
+	if got := nodePoolSpecToAPI(nodePoolSpecFromAPI(np)); !reflect.DeepEqual(got, np) {
+		t.Errorf("node pool spec round trip = %+v, want %+v", got, np)
+	}
 }
 
 func TestKubernetesGetResponseToModel_KeepsPassword(t *testing.T) {
@@ -427,6 +433,7 @@ const (
 	testImageId      = "33333333-3333-3333-3333-333333333333"
 	testOtherImageId = "44444444-4444-4444-4444-444444444444"
 	testSubnetId     = "99999999-9999-9999-9999-999999999999"
+	testPfsId        = "55555555-5555-5555-5555-555555555555"
 )
 
 func clusterModel(version string, imageId string) ResourceKubernetesClusterModel {
@@ -562,7 +569,7 @@ func TestKubernetesClusterUpdate_RejectsPasswordChange(t *testing.T) {
 	}
 }
 
-func nodePoolModel() ResourceKubernetesNodePoolModel {
+func nodePoolModel(pfs types.String) ResourceKubernetesNodePoolModel {
 	return ResourceKubernetesNodePoolModel{
 		Id:              types.StringValue(testNodePoolId),
 		Tags:            types.MapValueMust(types.StringType, map[string]attr.Value{}),
@@ -580,6 +587,8 @@ func nodePoolModel() ResourceKubernetesNodePoolModel {
 				BlockStorage: types.StringValue("p-bs"),
 				PublicIp:     types.StringValue("p-ip"),
 			},
+			ParallelFileSystemId: pfs,
+			VirtualClusterId:     types.StringNull(),
 		},
 		Username: types.StringValue("admin"),
 		Password: types.StringValue("s3cret"),
@@ -620,6 +629,59 @@ func nodePoolResponse(
 	}
 }
 
+func TestKubernetesNodePoolUpdate_ParallelFileSystem(t *testing.T) {
+	ctx := context.Background()
+	attached, detached := types.StringValue(testPfsId), types.StringNull()
+
+	cases := []struct {
+		name        string
+		before      types.String
+		after       types.String
+		wantPatched interface{}
+	}{
+		{"attach", detached, attached, testPfsId},
+		{"detach", attached, detached, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, fake := newFakeAPI(t, func(method, _ string) (int, interface{}) {
+				if method == http.MethodPatch {
+					return http.StatusOK, map[string]string{"id": testNodePoolId}
+				}
+				return http.StatusOK, nodePoolResponse(nodePoolModel(tc.after))
+			})
+			r := &ResourceKubernetesNodePool{client: client}
+			s := validSchema(t, r)
+
+			state := nodePoolState(t, s, nodePoolModel(tc.before))
+			resp := &fwresource.UpdateResponse{State: state}
+			r.Update(ctx, fwresource.UpdateRequest{
+				State: state,
+				Plan:  tfsdk.Plan{Schema: s, Raw: nodePoolState(t, s, nodePoolModel(tc.after)).Raw},
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("Update: %v", resp.Diagnostics)
+			}
+
+			want := map[string]interface{}{"parallel_file_system_id": tc.wantPatched}
+			if !reflect.DeepEqual(fake.bodies[0], want) {
+				t.Errorf("PATCH body = %v, want %v", fake.bodies[0], want)
+			}
+			// Without a version change there is nothing to wait for.
+			if len(fake.requests) != 2 {
+				t.Errorf("requests = %v, want a PATCH and a GET", fake.requests)
+			}
+
+			var got ResourceKubernetesNodePoolModel
+			resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
+			if !got.NodePoolSpec.ParallelFileSystemId.Equal(tc.after) {
+				t.Errorf("parallel_file_system_id = %v, want %v",
+					got.NodePoolSpec.ParallelFileSystemId, tc.after)
+			}
+		})
+	}
+}
+
 func TestKubernetesNodePoolCreate_RejectsOtherVersion(t *testing.T) {
 	client, fake := newFakeAPI(t, func(string, string) (int, interface{}) {
 		return http.StatusOK, clusterResponse("v1.36.0", "v1.36.0", testImageId)
@@ -627,7 +689,7 @@ func TestKubernetesNodePoolCreate_RejectsOtherVersion(t *testing.T) {
 	r := &ResourceKubernetesNodePool{client: client}
 	s := validSchema(t, r)
 
-	planned := nodePoolModel()
+	planned := nodePoolModel(types.StringNull())
 	planned.TargetVersion = types.StringValue("v1.35.0")
 	resp := &fwresource.CreateResponse{
 		State: tfsdk.State{
@@ -652,7 +714,7 @@ func TestKubernetesNodePoolCreate_RejectsOtherVersion(t *testing.T) {
 func TestKubernetesPartialState_ReadAndDelete(t *testing.T) {
 	ctx := context.Background()
 	cluster := clusterResponse("v1.36.0", "v1.36.0", testImageId)
-	pool := nodePoolResponse(nodePoolModel())
+	pool := nodePoolResponse(nodePoolModel(types.StringNull()))
 
 	client, fake := newFakeAPI(t, func(method, path string) (int, interface{}) {
 		switch {

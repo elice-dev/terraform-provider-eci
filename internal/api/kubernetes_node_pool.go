@@ -14,9 +14,11 @@ type NodePoolPricingIds struct {
 }
 
 type NodePoolSpec struct {
-	ImageId        string             `json:"image_id"`
-	StorageSizeGib int64              `json:"storage_size_gib"`
-	PricingIds     NodePoolPricingIds `json:"pricing_ids"`
+	ImageId              string             `json:"image_id"`
+	StorageSizeGib       int64              `json:"storage_size_gib"`
+	PricingIds           NodePoolPricingIds `json:"pricing_ids"`
+	ParallelFileSystemId *string            `json:"parallel_file_system_id,omitempty"`
+	VirtualClusterId     *string            `json:"virtual_cluster_id,omitempty"`
 }
 
 type ResourceKubernetesNodePoolGetResponse struct {
@@ -92,12 +94,14 @@ func (api *APIClient) PatchKubernetesNodePool(
 	id string,
 	targetVersionPtr *string,
 	imageIdPtr *string,
+	parallelFileSystemIdPtr **string,
 	targetReplicasPtr *int64,
 	tagsPtr *map[string]string,
 ) (*ResourceKubernetesNodePoolPatchResponse, error) {
 	params := map[string]interface{}{}
 	setIfNotNil(params, "target_version", targetVersionPtr)
 	setIfNotNil(params, "image_id", imageIdPtr)
+	setIfNotNil(params, "parallel_file_system_id", parallelFileSystemIdPtr)
 	setIfNotNil(params, "target_replicas", targetReplicasPtr)
 	setIfNotNil(params, "tags", tagsPtr)
 

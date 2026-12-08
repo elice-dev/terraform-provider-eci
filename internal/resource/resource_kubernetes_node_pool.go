@@ -26,9 +26,11 @@ type NodePoolPricingIdsModel struct {
 }
 
 type NodePoolSpecModel struct {
-	ImageId        types.String            `tfsdk:"image_id"`
-	StorageSizeGib types.Int64             `tfsdk:"storage_size_gib"`
-	PricingIds     NodePoolPricingIdsModel `tfsdk:"pricing_ids"`
+	ImageId              types.String            `tfsdk:"image_id"`
+	StorageSizeGib       types.Int64             `tfsdk:"storage_size_gib"`
+	PricingIds           NodePoolPricingIdsModel `tfsdk:"pricing_ids"`
+	ParallelFileSystemId types.String            `tfsdk:"parallel_file_system_id"`
+	VirtualClusterId     types.String            `tfsdk:"virtual_cluster_id"`
 }
 
 type ResourceKubernetesNodePoolModel struct {
@@ -70,6 +72,8 @@ func nodePoolSpecToAPI(spec *NodePoolSpecModel) api.NodePoolSpec {
 			BlockStorage: spec.PricingIds.BlockStorage.ValueString(),
 			PublicIp:     spec.PricingIds.PublicIp.ValueString(),
 		},
+		ParallelFileSystemId: spec.ParallelFileSystemId.ValueStringPointer(),
+		VirtualClusterId:     spec.VirtualClusterId.ValueStringPointer(),
 	}
 }
 
@@ -82,6 +86,8 @@ func nodePoolSpecFromAPI(spec api.NodePoolSpec) *NodePoolSpecModel {
 			BlockStorage: types.StringValue(spec.PricingIds.BlockStorage),
 			PublicIp:     types.StringValue(spec.PricingIds.PublicIp),
 		},
+		ParallelFileSystemId: StringValOrNull(spec.ParallelFileSystemId),
+		VirtualClusterId:     StringValOrNull(spec.VirtualClusterId),
 	}
 }
 
@@ -130,6 +136,21 @@ func (r *ResourceKubernetesNodePool) Metadata(
 func (r *ResourceKubernetesNodePool) Schema(
 	ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse,
 ) {
+	specAttributes := kubernetesSpecAttributes(false)
+	specAttributes["parallel_file_system_id"] = schema.StringAttribute{
+		Description: "id of parallel file system mounted at /mnt/pfs on every node. " +
+			"It needs an image with the vastnfs client, and changing it rolls the nodes in place.",
+		Optional:   true,
+		Validators: uuidValidators(),
+	}
+	specAttributes["virtual_cluster_id"] = schema.StringAttribute{
+		Description: "id of virtual cluster whose GPU fabric (InfiniBand or RoCE) connects the nodes. " +
+			"Its instance type must match vm_allocation, and it is fixed after creation.",
+		Optional:      true,
+		Validators:    uuidValidators(),
+		PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+	}
+
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Managed Kubernetes Node Pool",
 
@@ -202,7 +223,7 @@ func (r *ResourceKubernetesNodePool) Schema(
 			"node_pool_spec": schema.SingleNestedAttribute{
 				Description: "spec of the nodes",
 				Required:    true,
-				Attributes:  kubernetesSpecAttributes(false),
+				Attributes:  specAttributes,
 			},
 			"username": schema.StringAttribute{
 				Description:   "login username of the nodes",
@@ -223,6 +244,7 @@ func (r *ResourceKubernetesNodePool) Schema(
 						path.Root("username"),
 						path.Root("node_pool_spec").AtName("storage_size_gib"),
 						path.Root("node_pool_spec").AtName("pricing_ids"),
+						path.Root("node_pool_spec").AtName("virtual_cluster_id"),
 					),
 				},
 			},
@@ -440,11 +462,19 @@ func (r *ResourceKubernetesNodePool) Update(
 		return
 	}
 
+	// A null value detaches the parallel file system, so it is sent only when it changed.
+	var parallelFileSystemIdPtr **string
+	if !plan.NodePoolSpec.ParallelFileSystemId.Equal(state.NodePoolSpec.ParallelFileSystemId) {
+		parallelFileSystemId := plan.NodePoolSpec.ParallelFileSystemId.ValueStringPointer()
+		parallelFileSystemIdPtr = &parallelFileSystemId
+	}
+
 	versionPtr := changedString(plan.TargetVersion, state.TargetVersion)
 	if _, err := r.client.PatchKubernetesNodePool(
 		id,
 		versionPtr,
 		changedString(plan.NodePoolSpec.ImageId, state.NodePoolSpec.ImageId),
+		parallelFileSystemIdPtr,
 		replicasPtr,
 		tagsPtr,
 	); err != nil {
