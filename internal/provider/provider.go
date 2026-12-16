@@ -193,6 +193,9 @@ func (p *EliceCloudProvider) Resources(_ context.Context) []func() resource.Reso
 			return res.NewResourceVirtualMachineAllocation()
 		},
 		func() resource.Resource {
+			return res.NewResourceVirtualMachineGroup()
+		},
+		func() resource.Resource {
 			return res.NewResourceVirtualNetwork()
 		},
 		func() resource.Resource {

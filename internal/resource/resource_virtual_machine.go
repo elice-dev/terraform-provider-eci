@@ -43,6 +43,7 @@ type ResourceVirtualMachineModel struct {
 	Username     types.String `tfsdk:"username"`
 	Password     types.String `tfsdk:"password"`
 	OnInitScript types.String `tfsdk:"on_init_script"`
+	GroupId      types.String `tfsdk:"group_id"`
 
 	Allocated types.String `tfsdk:"allocated"`
 	Deleted   types.String `tfsdk:"deleted"`
@@ -77,6 +78,7 @@ func resourceVirtualMachineGetResponseToVirtualMachineModel(
 	data.Status = types.StringValue(string(response.Status))
 	data.Username = types.StringValue(response.Username)
 	data.OnInitScript = types.StringValue(response.OnInitScript)
+	data.GroupId = StringOrNull(response.GroupId)
 
 	return diag.Diagnostics{}
 }
@@ -176,6 +178,13 @@ func (r *ResourceVirtualMachine) Schema(
 				Required:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
+			"group_id": schema.StringAttribute{
+				Description: "id of virtual machine group that the virtual machine belongs to; it " +
+					"can be changed only while the virtual machine has no " +
+					"eci_virtual_machine_allocation, otherwise the update fails with 409. The " +
+					"group must be in the same zone and not managed by a kubernetes cluster",
+				Optional: true,
+			},
 		},
 	}
 }
@@ -228,6 +237,7 @@ func (r *ResourceVirtualMachine) Create(
 		plan.Username.ValueString(),
 		plan.Password.ValueString(),
 		plan.OnInitScript.ValueString(),
+		plan.GroupId.ValueStringPointer(),
 		tags,
 	)
 
@@ -313,6 +323,12 @@ func (r *ResourceVirtualMachine) Update(
 		pricingIdPtr = plan.PricingId.ValueStringPointer()
 	}
 
+	var groupIdPtr **string = nil
+	if !plan.GroupId.Equal(state.GroupId) {
+		groupId := plan.GroupId.ValueStringPointer()
+		groupIdPtr = &groupId
+	}
+
 	var tagsPtr *map[string]string = nil
 	if !plan.Tags.Equal(state.Tags) {
 		tags := map[string]string{}
@@ -326,7 +342,7 @@ func (r *ResourceVirtualMachine) Update(
 
 	id := state.Id.ValueString()
 	_, err := r.client.PatchVirtualMachine(
-		id, instanceTypeIdPtr, pricingIdPtr, namePtr, alwaysOnPtr, tagsPtr,
+		id, instanceTypeIdPtr, pricingIdPtr, namePtr, alwaysOnPtr, groupIdPtr, tagsPtr,
 	)
 
 	if err != nil {
@@ -422,7 +438,7 @@ func (r *ResourceVirtualMachine) Delete(
 
 	if state.AlwaysOn.ValueBool() {
 		var falsePtr = false
-		_, err = r.client.PatchVirtualMachine(id, nil, nil, nil, &falsePtr, nil)
+		_, err = r.client.PatchVirtualMachine(id, nil, nil, nil, &falsePtr, nil, nil)
 		if err != nil {
 			addResourceError(
 				&resp.Diagnostics,

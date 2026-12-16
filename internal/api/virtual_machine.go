@@ -27,6 +27,7 @@ type ResourceVirtualMachineGetResponse struct {
 	OnInitScript   string            `json:"on_init_script"`
 	PricingId      uuid.UUID         `json:"pricing_id"`
 	PricingType    string            `json:"pricing_type"`
+	GroupId        *uuid.UUID        `json:"group_id,omitempty"`
 }
 
 type ResourceVirtualMachinePostResponse struct {
@@ -59,6 +60,7 @@ func (api *APIClient) PostVirtualMachine(
 	username string,
 	password string,
 	onInitScript string,
+	groupId *string,
 	tags map[string]string,
 ) (*ResourceVirtualMachinePostResponse, error) {
 	resp, err := api.restyClient.R().
@@ -74,6 +76,7 @@ func (api *APIClient) PostVirtualMachine(
 			"username":         username,
 			"password":         password,
 			"on_init_script":   onInitScript,
+			"group_id":         groupId,
 			"tags":             tags,
 		}).
 		Post(fmt.Sprintf("%s/user/resource/compute/virtual_machine", api.pathPrefix))
@@ -87,6 +90,7 @@ func (api *APIClient) PatchVirtualMachine(
 	pricingIdPtr *string,
 	namePtr *string,
 	alwaysOnPtr *bool,
+	groupIdPtr **string,
 	tagsPtr *map[string]string,
 ) (*ResourceVirtualMachinePatchResponse, error) {
 	params := map[string]interface{}{}
@@ -94,6 +98,7 @@ func (api *APIClient) PatchVirtualMachine(
 	setIfNotNil(params, "instance_type_id", instanceTypeIdPtr)
 	setIfNotNil(params, "pricing_id", pricingIdPtr)
 	setIfNotNil(params, "always_on", alwaysOnPtr)
+	setIfNotNil(params, "group_id", groupIdPtr)
 	setIfNotNil(params, "tags", tagsPtr)
 
 	resp, err := api.restyClient.R().
