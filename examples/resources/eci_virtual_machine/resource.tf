@@ -12,6 +12,8 @@ resource "eci_virtual_machine" "my_virtual_machine" {
   password="secretpassword1!"
   on_init_script="#!/bin/bash\necho 'Hello, Elice!' > /home/elice/hello.txt\nchmod 644 /home/elice/hello.txt"
   dr=false
+  # optional: spread this VM across hosts with the other members of the group
+  group_id="${eci_virtual_machine_group.my_virtual_machine_group.id}"
   tags = {
     "created-by": "terraform"
   }
